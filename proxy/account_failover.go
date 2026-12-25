@@ -119,6 +119,13 @@ func isAuthErrorMessage(msg string) bool {
 		strings.Contains(msg, "refresh token expired")
 }
 
+func isRefreshTokenRevokedMessage(msg string) bool {
+	msg = strings.ToLower(msg)
+	return strings.Contains(msg, "invalid_grant") ||
+		strings.Contains(msg, "refresh token expired") ||
+		strings.Contains(msg, "invalid refresh token")
+}
+
 func (h *Handler) disableAccount(account *config.Account, banStatus, banReason string) {
 	if account == nil {
 		return
@@ -176,7 +183,25 @@ func (h *Handler) handleAccountFailure(account *config.Account, err error) {
 		// but never auto-disable — operators can still investigate via warn logs.
 		h.pool.RecordError(account.ID, false)
 	case isAuthErrorMessage(errMsg):
-		h.disableAccount(account, "BANNED", "Authentication failed - token invalid or expired")
+		// A 401/403 can come from a stale access token, a proxy/VPN that is not
+		// ready after wake, or a transient upstream error. Only a refresh token
+		// the issuer explicitly rejects is unrecoverable.
+		if isRefreshTokenRevokedMessage(errMsg) {
+			h.disableAccount(account, "BANNED", "Authentication failed - refresh token revoked or expired")
+			return
+		}
+		if config.IsAPIKeyAccount(account) {
+			h.pool.RecordError(account.ID, false)
+			return
+		}
+		if _, refreshErr := h.refreshAccountToken(account, true); refreshErr != nil {
+			if isRefreshTokenRevokedMessage(refreshErr.Error()) {
+				h.disableAccount(account, "BANNED", "Authentication failed - refresh token revoked or expired")
+				return
+			}
+			logger.Warnf("[AccountFailover] Forced refresh failed for %s, not disabling: %v", account.Email, refreshErr)
+		}
+		h.pool.RecordError(account.ID, false)
 	default:
 		h.pool.RecordError(account.ID, false)
 	}
